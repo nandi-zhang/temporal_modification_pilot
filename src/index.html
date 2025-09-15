@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Camera Buffer + Speed Warp (No Distortion)</title>
+<style>
+  :root { --bg:#0b0b0c; --fg:#e8e8ea; --muted:#9aa0a6; --accent:#6ea8fe; --vh:100vh; }
+  html, body { height:100%; }
+  body { margin:0; background:var(--bg); color:var(--fg); font-family: ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial; }
+  .app {
+    position:relative; width:100vw; height:var(--vh);
+    padding: calc(env(safe-area-inset-top, 0) + 8px) 8px calc(env(safe-area-inset-bottom, 0) + 8px) 8px;
+    box-sizing:border-box; display:flex; flex-direction:column; gap:10px;
+  }
+  .topbar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .spacer { flex:1; }
+  .chips { display:flex; gap:8px; flex-wrap:wrap; }
+  .chip { border-radius:999px; padding:4px 10px; font-size:12px; border:1px solid #2a2c33; background:#141417; color:#b9c0c8; }
+  .live { color:#18c08f; border-color:#13493c; background:#0e2a22; }
+  .warn { color:#ffcd70; border-color:#5a471e; background:#2b2313; }
+  .danger { color:#ff7b7b; border-color:#5a1e1e; background:#2b1313; }
+  button { background:#1a1b20; color:var(--fg); border:1px solid #2a2c33; border-radius:10px; padding:10px 14px; }
+  button.primary { background:#2a3343; border-color:#3b4961; }
+  .panel { background:#141417; border:1px solid #25262b; border-radius:12px; padding:10px; }
+  .controls { display:grid; grid-template-columns: 1fr 1fr; gap:10px; }
+  .control label { display:block; font-size:12px; color:var(--muted); margin-bottom:6px; }
+  .control output { font-variant-numeric: tabular-nums; margin-left:6px; color:var(--accent); }
+  /* Canvas fills remaining vertical space. We will letterbox inside it. */
+  canvas { width:100%; flex:1 1 auto; background:#000; border-radius:14px; }
+</style>
+</head>
+<body>
+<div class="app" id="app">
+  <div class="topbar">
+    <button id="start" class="primary">▶︎ Start Camera</button>
+    <button id="stop">■ Stop</button>
+    <div class="spacer"></div>
+    <div class="chips">
+      <span id="status" class="chip">idle</span>
+      <span id="mode" class="chip">real-time</span>
+      <span id="fps" class="chip">0 fps</span>
+    </div>
+  </div>
+
+  <canvas id="view"></canvas>
+
+  <div class="panel">
+    <div class="controls">
+      <div class="control">
+        <label>Latency <output id="latVal">100</output> ms</label>
+        <input id="latency" type="range" min="0" max="300" step="10" value="100" />
+      </div>
+      <div class="control">
+        <label>Speed <output id="spdVal">1.00</output>×</label>
+        <input id="speed" type="range" min="0.8" max="1.2" step="0.01" value="1.00" />
+      </div>
+      <div class="control">
+        <label>Internal Resolution</label>
+        <select id="res">
+          <option value="640x360" selected>640×360 (fast)</option>
+          <option value="960x540">960×540</option>
+          <option value="1280x720">1280×720</option>
+        </select>
+      </div>
+      <div class="control">
+        <label><input id="blend" type="checkbox" /> Frame-blend smoothing</label>
+      </div>
+    </div>
+    <small style="color:#9aa0a6">Letterboxing preserves aspect ratio — no stretching.</small>
+  </div>
+</div>
+
+<video id="vid" playsinline webkit-playsinline muted style="display:none"></video>
+
+<script>
+(function(){
+  // --- Mobile 100vh fix (so canvas truly fills visible area) ---
+  function setVh(){ document.documentElement.style.setProperty('--vh', window.innerHeight + 'px'); }
+  setVh(); window.addEventListener('resize', setVh); window.addEventListener('orientationchange', ()=>setTimeout(setVh, 250));
+
+  const startBtn = document.getElementById('start');
+  const stopBtn  = document.getElementById('stop');
+  const statusEl = document.getElementById('status');
+  const modeEl   = document.getElementById('mode');
+  const fpsEl    = document.getElementById('fps');
+  const canvas   = document.getElementById('view');
+  const ctx      = canvas.getContext('2d', { alpha:false, desynchronized:true });
+  const video    = document.getElementById('vid');
+
+  const latencyIn = document.getElementById('latency');
+  const speedIn   = document.getElementById('speed');
+  const resIn     = document.getElementById('res');
+  const blendIn   = document.getElementById('blend');
+  const latVal    = document.getElementById('latVal');
+  const spdVal    = document.getElementById('spdVal');
+
+  let capturing = false, rafId = null, capRafId = null, stream = null;
+
+  // Ring buffer (store downscaled frames with timestamps)
+  const MAX_FRAMES = 90;
+  let frameBuf = new Array(MAX_FRAMES).fill(null).map(()=>({c:null, cx:null, t:0, w:0, h:0}));
+  let writeIdx = 0, bufCount = 0;
+
+  // Playback clock
+  let lastNow = 0;
+  let playbackTime = 0;
+
+  // FPS metrics
+  let lastFpsTime = performance.now(), framesThisSecond = 0;
+
+  function updateLabels(){
+    latVal.textContent = (+latencyIn.value).toString();
+    spdVal.textContent = (+speedIn.value).toFixed(2);
+    const isRealtime = (+latencyIn.value===0) && (Math.abs(+speedIn.value-1)<1e-3);
+    modeEl.textContent = isRealtime ? 'real-time' : 'altered';
+    modeEl.className = 'chip ' + (isRealtime ? 'live' : (+speedIn.value>1?'warn':'danger'));
+  }
+  latencyIn.addEventListener('input', updateLabels);
+  speedIn.addEventListener('input', updateLabels);
+  updateLabels();
+
+  // Keep canvas internal bitmap matched to chosen internal resolution (for performance).
+  function parseRes(){ const [w,h] = resIn.value.split('x').map(Number); return {w,h}; }
+  function sizeCanvasBitmap(){ const {w,h} = parseRes(); canvas.width = w; canvas.height = h; }
+
+  function allocBufferCanvases(w,h){
+    frameBuf.forEach(f=>{
+      f.c = document.createElement('canvas'); f.c.width = w; f.c.height = h;
+      f.cx = f.c.getContext('2d', { alpha:false });
+      f.t = 0; f.w=w; f.h=h;
+    });
+    writeIdx = 0; bufCount = 0;
+  }
+
+  async function start(){
+    if(capturing) return;
+    try{
+      const {w,h} = parseRes();
+      sizeCanvasBitmap();
+      allocBufferCanvases(w,h);
+
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio:false,
+        video: { facingMode:'environment', width:{ideal:1920}, height:{ideal:1080}, frameRate:{ideal:60, max:60} }
+      });
+      video.srcObject = stream;
+      await video.play();
+
+      statusEl.textContent = 'capturing';
+      statusEl.className = 'chip live';
+
+      capturing = true;
+      lastNow = performance.now();
+      playbackTime = lastNow - (+latencyIn.value);
+
+      captureLoop();
+      renderLoop();
+    }catch(err){
+      statusEl.textContent = 'error: ' + err.name;
+      statusEl.className = 'chip danger';
+      console.error(err);
+    }
+  }
+
+  function stop(){
+    capturing = false;
+    if(rafId) cancelAnimationFrame(rafId);
+    if(capRafId) cancelAnimationFrame(capRafId);
+    if(stream){ stream.getTracks().forEach(t=>t.stop()); stream = null; }
+    statusEl.textContent = 'stopped';
+    statusEl.className = 'chip';
+  }
+
+  startBtn.addEventListener('click', start, {passive:true});
+  stopBtn.addEventListener('click', stop, {passive:true});
+  resIn.addEventListener('change', ()=>{
+    const {w,h} = parseRes();
+    canvas.width = w; canvas.height = h;
+    allocBufferCanvases(w,h);
+  });
+
+  // Capture current video frame into ring buffer, downscaled once
+  function captureLoop(){
+    if(!capturing) return;
+    const now = performance.now();
+    const slot = frameBuf[writeIdx];
+    try{
+      slot.cx.drawImage(video, 0, 0, slot.w, slot.h);
+      slot.t = now;
+      writeIdx = (writeIdx + 1) % MAX_FRAMES;
+      bufCount = Math.min(bufCount + 1, MAX_FRAMES);
+    }catch(e){}
+    capRafId = requestAnimationFrame(captureLoop);
+  }
+
+  // Draw with letterboxing so the source aspect is preserved (no distortion)
+  function drawContain(srcCanvas, dstCtx, dstW, dstH){
+    const sW = srcCanvas.width, sH = srcCanvas.height;
+    const sAR = sW / sH, dAR = dstW / dstH;
+    let drawW, drawH, offX, offY;
+    if (dAR > sAR) { // destination wider -> fit by height
+      drawH = dstH; drawW = drawH * sAR; offX = (dstW - drawW) / 2; offY = 0;
+    } else {        // destination taller -> fit by width
+      drawW = dstW; drawH = drawW / sAR; offX = 0; offY = (dstH - drawH) / 2;
+    }
+    dstCtx.fillStyle = '#000'; dstCtx.fillRect(0,0,dstW,dstH);              // bars
+    dstCtx.drawImage(srcCanvas, offX, offY, drawW, drawH);                   // image
+  }
+
+  // Compute the CSS pixel size of the canvas element (used for letterboxing).
+  function getCanvasCssSize(){
+    const rect = canvas.getBoundingClientRect();
+    return { w: Math.max(1, Math.floor(rect.width)), h: Math.max(1, Math.floor(rect.height)) };
+  }
+
+  function findFrameAt(timeMs){
+    if(bufCount===0) return null;
+    let best=null, bestDt=Infinity;
+    for(let i=0;i<bufCount;i++){
+      const idx=(writeIdx-1-i+MAX_FRAMES)%MAX_FRAMES;
+      const f=frameBuf[idx]; const dt=timeMs - f.t;
+      if(dt>=0 && dt<bestDt){ best=f; bestDt=dt; }
+    }
+    if(!best){ const oldestIdx=(writeIdx-bufCount+MAX_FRAMES)%MAX_FRAMES; best=frameBuf[oldestIdx]; }
+    return best;
+  }
+
+  function renderLoop(){
+    if(!capturing) return;
+    const now = performance.now();
+    const dt = now - lastNow; lastNow = now;
+
+    const latencyMs = +latencyIn.value;
+    const speed = +speedIn.value;
+    playbackTime += dt * speed;
+
+    const maxPlayable = now - Math.max(0, latencyMs);
+    if(playbackTime > maxPlayable) playbackTime = maxPlayable;
+
+    const frame = findFrameAt(playbackTime);
+    const { w:cssW, h:cssH } = getCanvasCssSize();
+
+    // Scale drawing to the visible CSS size (so letterbox math is correct)
+    if (canvas.width !== canvas.width || canvas.height !== canvas.height) {} // noop, placeholder
+    ctx.setTransform(cssW / canvas.width, 0, 0, cssH / canvas.height, 0, 0);
+
+    if(frame){
+      if(blendIn.checked){
+        drawContain(frame.c, ctx, canvas.width, canvas.height);
+        ctx.globalAlpha = 0.15;
+        drawContain(frame.c, ctx, canvas.width, canvas.height);
+        ctx.globalAlpha = 1.0;
+      } else {
+        drawContain(frame.c, ctx, canvas.width, canvas.height);
+      }
+    } else {
+      // ctx.fillStyle = '#000'; ctx.fillRect(0,0,canvas.width,canvas.height);
+    }
+
+    // HUD
+    // ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.fillRect(8,8,210,60);
+    // ctx.fillStyle = '#fff'; ctx.font = '12px system-ui, -apple-system';
+    // ctx.fillText(`latency: ${latencyMs} ms`, 16, 28);
+    // ctx.fillText(`speed:  ${speed.toFixed(2)}×`, 16, 46);
+
+    framesThisSecond++;
+    if(now - lastFpsTime >= 1000){
+      fpsEl.textContent = `${framesThisSecond} fps`;
+      framesThisSecond = 0; lastFpsTime = now;
+    }
+    rafId = requestAnimationFrame(renderLoop);
+  }
+})();
+</script>
+</body>
+</html>
